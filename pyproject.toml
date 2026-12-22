@@ -1,0 +1,25 @@
+[project]
+name = "multi-agent-rag-demo"
+version = "0.1.0"
+description = "Add your description here"
+readme = "README.md"
+authors = [
+    { name = "Ammar Yasir Naich", email = "ammar.naich@coldbanana.com" }
+]
+requires-python = ">=3.13"
+dependencies = [
+    "fastembed>=0.10.0",
+    "langchain-core>=1.9.6",
+    "langchain-openai>=1.8.11",
+    "langchain-qdrant>=1.2.0",
+    "langgraph>=1.3.5",
+    "pydantic>=2.14.4",
+    "qdrant-client>=1.15.1",
+]
+
+[project.scripts]
+multi-agent-rag-demo = "multi_agent_rag_demo:main"
+
+[build-system]
+requires = ["uv_build>=0.12.8,<0.13.0"]
+build-backend = "uv_build"

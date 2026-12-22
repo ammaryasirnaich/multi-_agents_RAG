@@ -5,8 +5,11 @@ import json
 import uuid
 from typing import Literal, TypedDict
 
+import httpx
+from fastembed import TextEmbedding
 from langchain_core.documents import Document
-from langchain_ollama import ChatOllama, OllamaEmbeddings
+from langchain_core.embeddings import Embeddings
+from langchain_openai import ChatOpenAI
 from langchain_qdrant import QdrantVectorStore
 from langgraph.graph import END, START, StateGraph
 from pydantic import BaseModel, Field
@@ -25,9 +28,12 @@ CATALOGUE = [
      "Installation is not included."),
 ]
 DEFAULT_QUESTION = "Compare P40KA and P60KA: widths, included keys and warranty."
+DEFAULT_CHAT_MODEL = "Qwen/Qwen2.5-7B-Instruct-AWQ"
+DEFAULT_EMBEDDING_MODEL = "BAAI/bge-small-en-v1.5"
+DEFAULT_VLLM_URL = "http://localhost:8001/v1"
 
 
-# 2. Agent interfaces: structured outputs from Ollama via Pydantic.
+# 2. Agent interfaces: structured outputs from the local vLLM chat model via Pydantic.
 class Plan(BaseModel):
     intent: str
     queries: list[str] = Field(min_length=1, max_length=4)
@@ -104,15 +110,46 @@ def ask(llm, schema, instruction, **data):
     ])
 
 
-# 3. Ingestion: documents -> local Ollama embeddings -> Qdrant vectors.
+class FastEmbedder(Embeddings):
+    """CPU embeddings from FastEmbed. Reuses the local /tmp FastEmbed cache."""
+
+    def __init__(self, model_name: str):
+        self.model_name = model_name
+        self._model = TextEmbedding(model_name=model_name)
+
+    def embed_documents(self, texts: list[str]) -> list[list[float]]:
+        return [vector.tolist() for vector in self._model.embed(texts)]
+
+    def embed_query(self, text: str) -> list[float]:
+        return next(self._model.query_embed(text)).tolist()
+
+
+def ensure_vllm_ready(base_url: str, model: str) -> None:
+    """Fail fast if the existing vLLM server is down or serving another model."""
+    models_url = base_url.rstrip("/") + "/models"
+    try:
+        response = httpx.get(models_url, timeout=5.0)
+        response.raise_for_status()
+    except httpx.HTTPError as exc:
+        raise SystemExit(
+            f"Cannot reach vLLM at {base_url}. Start the existing chat server first. "
+            f"Original error: {exc}"
+        ) from exc
+    served = {item["id"] for item in response.json().get("data", [])}
+    if model not in served:
+        available = ", ".join(sorted(served)) or "(none)"
+        raise SystemExit(
+            f"vLLM at {base_url} is serving {available}, not {model}."
+        )
+
+
+# 3. Ingestion: documents -> local FastEmbed vectors -> Qdrant.
 def create_store(args):
     documents = [
         Document(page_content=text, metadata={"source_id": sid, "product": product})
         for sid, product, text in CATALOGUE
     ]
-    embeddings = OllamaEmbeddings(
-        model=args.embedding_model, base_url=args.ollama_url
-    )
+    embeddings = FastEmbedder(args.embedding_model)
     # A new demo collection avoids overwriting or deleting existing user data.
     collection = "rag_demo_" + uuid.uuid4().hex[:10]
     connection = {"url": args.qdrant_url} if args.qdrant_url else {"location": ":memory:"}
@@ -184,7 +221,7 @@ def build_graph(llm, store, mode, force_retry=False):
         return {"intent": result.intent, "queries": result.queries, "last_node": "plan"}
 
     def retrieve(state: State):
-        # Actual LangChain retriever API; calls Ollama embeddings + Qdrant search.
+        # Actual LangChain retriever API; calls FastEmbed embeddings + Qdrant search.
         k = min(5, 2 + state["retries"])
         retriever = store.as_retriever(search_kwargs={"k": k})
         found = {item["source_id"]: item for item in state["evidence"]}
@@ -320,16 +357,23 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--mode", choices=["rules", "llm", "both"], default="both")
     parser.add_argument("--question", default=DEFAULT_QUESTION)
-    parser.add_argument("--model", default="qwen2.5:7b")
-    parser.add_argument("--embedding-model", default="nomic-embed-text")
-    parser.add_argument("--ollama-url", default="http://localhost:11434")
+    parser.add_argument("--model", default=DEFAULT_CHAT_MODEL)
+    parser.add_argument("--embedding-model", default=DEFAULT_EMBEDDING_MODEL)
+    parser.add_argument("--vllm-url", default=DEFAULT_VLLM_URL)
     parser.add_argument("--qdrant-url", help="Optional Qdrant server; defaults to RAM-local Qdrant")
     parser.add_argument("--max-retries", type=int, choices=range(6), default=2)
     parser.add_argument("--trace", action="store_true", help="Print the complete update from each node")
     parser.add_argument("--force-retry", action="store_true", help="Inject an invalid citation on first draft")
     args = parser.parse_args()
 
-    llm = ChatOllama(model=args.model, base_url=args.ollama_url, temperature=0)
+    ensure_vllm_ready(args.vllm_url, args.model)
+    llm = ChatOpenAI(
+        model=args.model,
+        base_url=args.vllm_url,
+        api_key="not-needed",
+        temperature=0,
+        use_responses_api=False,
+    )
     store = create_store(args)
     modes = ["rules", "llm"] if args.mode == "both" else [args.mode]
     for mode in modes:

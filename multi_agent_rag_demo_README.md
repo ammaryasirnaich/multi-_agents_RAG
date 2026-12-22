@@ -1,42 +1,50 @@
 # Multi-agent RAG demo
 
-Learn agent interfaces and orchestration with one Python script, local Ollama,
-LangChain and LangGraph, and an actual Qdrant vector database.
+Learn agent interfaces and orchestration with one Python script, a local vLLM
+chat server, FastEmbed, LangChain and LangGraph, and an actual Qdrant vector
+database.
 
 The catalogue is fictional. There are no paid APIs, web UI, custom framework,
 external knowledge sources, or production storage requirements.
 
-## 1. Setup (Linux/macOS, Python 3.11+)
+This demo reuses the local models already downloaded for the Agentic RAG System
+project:
 
-Install Ollama from https://ollama.com/download, then start its local service
-(if it is not already running):
+- Chat: vLLM serving `Qwen/Qwen2.5-7B-Instruct-AWQ` at `http://localhost:8001/v1`
+- Embeddings: FastEmbed `BAAI/bge-small-en-v1.5` on CPU
+
+The vLLM process is chat-only, so embeddings stay on CPU and do not compete
+with the GPU chat model.
+
+## 1. Setup (Linux, Python 3.13+)
+
+Start the existing vLLM chat server if it is not already running. From the
+Agentic RAG System directory:
 
 ```bash
-ollama serve
+./start_services.sh
 ```
 
-In another terminal:
+That script starts Qdrant and vLLM. This demo can also keep Qdrant in local
+in-memory mode, so only the vLLM chat server is required. Confirm the served
+model with:
 
 ```bash
-ollama pull qwen2.5:7b
-ollama pull nomic-embed-text
+curl http://127.0.0.1:8001/v1/models
 ```
 
 In the directory containing the Python script:
 
 ```bash
-python3 -m venv .venv
-source .venv/bin/activate
-python -m pip install langgraph==1.3.5 langchain-core==1.9.6 \
-    langchain-ollama==1.2.0 langchain-qdrant==1.2.0 \
-    qdrant-client==1.15.1
-python multi_agent_rag_demo.py --mode both --trace
+uv sync
+uv run python multi_agent_rag_demo.py --mode both --trace
 ```
 
-These package versions were installed for the graph/database tests using
-Python 3.12. The default model is configurable (see below); download whichever
-chat and embedding models you choose before starting. The chat model should
-support Ollama structured output.
+The default chat model is the Hugging Face ID already served by vLLM. The
+default embedding model is the FastEmbed model already cached under
+`/tmp/fastembed_cache`. Both can be overridden with `--model` and
+`--embedding-model`. The chat model should support JSON-schema structured
+output.
 
 If using a corporate proxy, ensure localhost bypasses it (NO_PROXY).
 If an import complains about SOCKS support, install `httpx[socks]` or correct
@@ -71,7 +79,7 @@ but have independent execution state.
 
 ```mermaid
 flowchart TD
-    KB[Five catalogue records] --> EM[Ollama embeddings]
+    KB[Five catalogue records] --> EM[FastEmbed embeddings]
     EM --> DB[(Qdrant vector index)]
     U[CLI question] --> SUP[Supervisor]
     SUP -->|select| P[Plan]
@@ -97,11 +105,11 @@ The conditional LangGraph edges dispatch execution.
 | Agent | Reads from state | Returns to state | Main API |
 |---|---|---|---|
 | Supervisor | last_node, feedback, retries, approval | next_node, retries | Python rules or structured LLM call |
-| Query planner | question, feedback, previous queries | intent, queries | ChatOllama structured output with Plan |
+| Query planner | question, feedback, previous queries | intent, queries | ChatOpenAI structured output with Plan |
 | Retriever | queries, retries, evidence | evidence | store.as_retriever().invoke(query) |
-| Answer generator | question, evidence, feedback | claims | ChatOllama with Draft |
-| Grounding and citations | claims, evidence | grounded, grounding_issues | Python ID validation, then ChatOllama with Grounding |
-| Evaluation and reflection | question, claims, grounding results, evidence | approved, recommended, feedback | ChatOllama with Evaluation |
+| Answer generator | question, evidence, feedback | claims | ChatOpenAI with Draft |
+| Grounding and citations | claims, evidence | grounded, grounding_issues | Python ID validation, then ChatOpenAI with Grounding |
+| Evaluation and reflection | question, claims, grounding results, evidence | approved, recommended, feedback | ChatOpenAI with Evaluation |
 
 Each specialist also returns its own name in last_node.
 
@@ -123,26 +131,29 @@ defines the LLM output. The TypedDict State defines the graph's common contract.
 LangGraph supplies state to the function and merges its returned dictionary.
 The next node does not need to call the previous node directly.
 
-### B. Calling Ollama through LangChain
+### B. Calling vLLM through LangChain
 
 ```python
-llm = ChatOllama(model="qwen2.5:7b",
-                 base_url="http://localhost:11434",
-                 temperature=0)
+llm = ChatOpenAI(model="Qwen/Qwen2.5-7B-Instruct-AWQ",
+                 base_url="http://localhost:8001/v1",
+                 api_key="not-needed",
+                 temperature=0,
+                 use_responses_api=False)
 plan_result = llm.with_structured_output(
     Plan, method="json_schema"
 ).invoke("Find the widths and warranties of P40KA and P60KA.")
 print(plan_result.queries)
 ```
 
-The wrapper sends chat requests to the local Ollama server. The JSON-schema
-mode requests a structured response, and LangChain parses it into the
-specified Pydantic class. Model formatting and correctness can still fail.
+The wrapper sends OpenAI-compatible chat requests to the local vLLM server.
+The JSON-schema mode requests a structured response, and LangChain parses it
+into the specified Pydantic class. Model formatting and correctness can still
+fail.
 
 ### C. Calling Qdrant through LangChain
 
 ```python
-embeddings = OllamaEmbeddings(model="nomic-embed-text")
+embeddings = FastEmbedder("BAAI/bge-small-en-v1.5")
 store = QdrantVectorStore.from_documents(
     documents, embeddings,
     location=":memory:",
@@ -154,7 +165,7 @@ for doc in docs:
     print(doc.page_content, doc.metadata["source_id"])
 ```
 
-Ollama embeds the documents during indexing, and embeds a search query when
+FastEmbed embeds the documents during indexing, and embeds a search query when
 the retriever is invoked. Qdrant performs similarity search and returns
 documents and metadata. The retrieval worker merges results across queries by
 source ID. On a retry the search can retrieve more results (k increases).
@@ -213,7 +224,7 @@ python multi_agent_rag_demo.py --mode llm --trace
 
 Question: Compare P40KA and P60KA: widths, included keys and warranty.
 
-Example state snapshots (illustrative rather than an actual Ollama transcript):
+Example state snapshots (illustrative rather than an actual vLLM transcript):
 
 1. Planner returns:
 
@@ -308,7 +319,7 @@ attempts after the initial attempt.
 ```bash
 python multi_agent_rag_demo.py --mode rules --question "What is the warranty of P40EL?"
 python multi_agent_rag_demo.py --mode llm --question "What is the price of P40KA?"
-python multi_agent_rag_demo.py --mode both --model qwen2.5:7b --trace
+python multi_agent_rag_demo.py --mode both --model Qwen/Qwen2.5-7B-Instruct-AWQ --trace
 python multi_agent_rag_demo.py --help
 ```
 
@@ -323,9 +334,8 @@ it cannot verify a complete response, but LLM judgment is not infallible.
 - Verified both modes, successful routing, deliberate invalid-citation
   rejection and recovery, illegal-route fallback, retry exhaustion,
   and CLI state streaming with final citations.
-- A live Ollama model/server and server-mode Qdrant were not available here
-  for testing. The actual prompts, model judgments, embedding retrieval
-  quality and latency require a local live run.
+- Live vLLM structured-output behaviour, embedding retrieval quality and
+  latency should be checked with a local run against the existing server.
 - Citation ID validation is deterministic. Semantic grounding and completeness
   rely on model judgments and can be wrong. The demo cannot guarantee that
   all published claims are true.
@@ -338,6 +348,7 @@ it cannot verify a complete response, but LLM judgment is not infallible.
 ## Official API documentation
 
 - LangGraph Graph API: https://docs.langchain.com/oss/python/langgraph/use-graph-api
-- ChatOllama structured outputs: https://reference.langchain.com/python/langchain-ollama/chat_models/ChatOllama/with_structured_output
+- ChatOpenAI structured outputs: https://reference.langchain.com/python/langchain-openai/chat_models/base/ChatOpenAI/with_structured_output
+- vLLM OpenAI-compatible server: https://docs.vllm.ai/en/latest/serving/openai_compatible_server.html
 - Qdrant/LangChain local mode: https://qdrant.tech/documentation/integrations/langchain/
 - Qdrant quickstart: https://qdrant.tech/documentation/quick_start/
